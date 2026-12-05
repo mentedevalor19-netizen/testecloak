@@ -2,12 +2,17 @@ FROM php:8.4-fpm-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         nginx supervisor curl ca-certificates \
-        libsqlite3-dev libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
-    && docker-php-ext-install pdo_sqlite sqlite3 mbstring zip curl \
+        libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
+    && docker-php-ext-install mbstring zip curl \
     && printf "\n" | pecl install apcu \
     && printf "\n" | pecl install maxminddb \
     && docker-php-ext-enable apcu maxminddb \
-    && rm -rf /var/lib/apt/lists/* /tmp/pear
+    && rm -rf /var/lib/apt/lists/* /tmp/pear \
+    # pdo_sqlite/sqlite3 ship already compiled into this base image (confirmed
+    # by "already loaded" during docker-php-ext-install); rebuilding them as
+    # shared modules collides with that build, so this just verifies they're
+    # really there instead of silently trusting it.
+    && php -r 'exit((extension_loaded("pdo_sqlite") && extension_loaded("sqlite3")) ? 0 : 1);'
 
 WORKDIR /var/www/html
 
