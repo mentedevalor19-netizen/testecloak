@@ -1,0 +1,441 @@
+<?php
+
+require_once __DIR__ . '/debug.php';
+require_once __DIR__ . '/db/db.php';
+require_once __DIR__ . '/campaign.php';
+require_once __DIR__ . '/htmlprocessing.php';
+require_once __DIR__ . '/cookies.php';
+require_once __DIR__ . '/redirect.php';
+require_once __DIR__ . '/abtest.php';
+require_once __DIR__ . '/requestfunc.php';
+require_once __DIR__ . '/actions.php';
+require_once __DIR__ . '/conversion.php';
+require_once __DIR__ . '/experiments.php';
+
+function jscheck(Campaign $c): TdsAction
+{
+    $page = load_content_with_include('js/jscheck.html');
+
+    $detectJs = file_get_contents(__DIR__ . '/js/detect.js');
+    $detectJs = str_replace('{DEBUG}', DebugMethods::on() ? 'true' : 'false', $detectJs);
+    $detectJs = str_replace('{DOMAIN}', get_tds_path(), $detectJs);
+
+    $jbd = $c->black->jsBotDetection;
+    $js_checks_str = implode('", "', $jbd->events);
+    $detectJs = str_replace('{JSCHECKS}', $js_checks_str, $detectJs);
+    $detectJs = str_replace('{JSTIMEOUT}', $jbd->timeout, $detectJs);
+    $detectJs = str_replace('{JSTZMIN}', $jbd->tzMin, $detectJs);
+    $detectJs = str_replace('{JSTZMAX}', $jbd->tzMax, $detectJs);
+
+    if (!DebugMethods::on()) {
+        $hunter = new HunterObfuscator($detectJs);
+        $detectJs = $hunter->Obfuscate();
+    }
+    $needle = '<body>';
+    $page = insert_after_tag($page, $needle, "<script>{$detectJs}</script>");
+
+    $jscheckui = file_get_contents(__DIR__ . '/js/jscheckui.js');
+    if (!DebugMethods::on()) {
+        $hunter = new HunterObfuscator($jscheckui);
+        $jscheckui = $hunter->Obfuscate();
+    }
+    $page = insert_after_tag($page, $needle, "<script>{$jscheckui}</script>");
+
+    session_write('jscheck_pending', time());
+    return new TdsAction('jscheck', 'html', $page);
+}
+
+function safe(Campaign $c, FlowSettings $flow, array $clickparams, string $reason): TdsAction
+{
+    global $db;
+    $step = $flow->steps[0] ?? null;
+    if ($step === null || $step->getItems() === []) {
+        return new TdsAction('white', 'die', 'No executable variant in Safe Flow: ' . $flow->name);
+    }
+
+    $abtest = new AbTest($c);
+    [$variant] = $abtest->select_item($step->getItems(), 'white', $step->isFolder());
+    if (!$db->add_white_click($clickparams, $reason, $c->campaignId, $flow->name, $variant)) {
+        return new TdsAction('white', 'die', 'Failed to record Safe Flow click');
+    }
+
+    switch ($step->action) {
+        case 'error':
+            session_write('white', $variant);
+            return new TdsAction('white', 'error', $variant);
+        case 'folder':
+            session_write('white', $variant);
+            return new TdsAction(
+                'white',
+                'html',
+                load_white_content($variant, $step->getLoadMode($variant))
+            );
+        case 'curl':
+            $curl = $step->getCurlByLabel($variant);
+            if ($curl === null) {
+                return new TdsAction('white', 'error', 404);
+            }
+            session_write('white', $curl['url']);
+            return new TdsAction('white', 'html', load_white_curl($curl['url'], $curl['loadtype']));
+        case 'redirect':
+            $url = $step->getRedirectUrlByLabel($variant);
+            session_write('white', $url);
+            return new TdsAction('white', 'redirect', $url, $step->redirectType);
+        default:
+            return new TdsAction('white', 'error', 404);
+    }
+}
+
+function black(Campaign $c, FlowSettings $flow, array $clickparams): TdsAction
+{
+    global $db;
+
+    $userid = '';
+    $clickid = generate_clickid();
+    set_clickid($clickid);
+
+    $path = pick_path($c, $flow);
+    if ($path === null) {
+        return new TdsAction('black', 'die', "No executable path in flow: " . $flow->name);
+    }
+
+    experiment_save_flow_path(
+        $c->campaignId,
+        $flow->name,
+        $path->name,
+        $c->saveUserFlow
+    );
+    $step0 = $path->steps[0];
+    $step0Mvt = $step0->isFolder()
+        ? select_mvt_assignment($c, $flow, $path, 0)
+        : [];
+
+    // Record one click per full pass and first entered step.
+    if (!$db->add_black_click($userid, $clickid, $clickparams, $path->name, $flow->name, $c->campaignId)) {
+        return new TdsAction('black', 'die', 'Failed to record click');
+    }
+    if (!$db->add_click_step($clickid, 0, $step0->label(), $step0Mvt)) {
+        return new TdsAction('black', 'die', 'Failed to record step entry');
+    }
+
+    return render_black_action($c, $flow, $path, $clickparams, $clickid, $userid);
+}
+
+/**
+ * Rotate whole funnels: sticky assignment first, then equal/weighted/Thompson.
+ */
+function pick_path(Campaign $c, FlowSettings $flow): ?PathSettings
+{
+    $paths = $flow->activePaths();
+    if ($paths === []) {
+        return null;
+    }
+
+    $savedName = experiment_session_flow_path($c->campaignId, $flow->name, $flow);
+    if ($savedName === '' && $c->saveUserFlow) {
+        $savedName = experiment_sticky_flow_path($c->campaignId, $flow->name, $flow);
+    }
+    if ($savedName !== '') {
+        return $flow->findPath($savedName);
+    }
+
+    $names = array_map(static fn(PathSettings $p): string => $p->name, $paths);
+    $abtest = new AbTest($c);
+    if ($flow->distribution === 'thompson') {
+        $chosen = $abtest->select_thompson_path($names, $flow->name, $flow->optimize_for);
+    } else {
+        $weights = array_map(static fn(PathSettings $p): int => $p->weight, $paths);
+        $chosen = $abtest->select_distribution($names, $flow->distribution, $weights);
+    }
+    return $flow->findPath($chosen) ?? $paths[0];
+}
+
+final class NoMatchingFlowException extends RuntimeException
+{
+}
+
+function black_unique(Campaign $c, FiltrationCore $clkr): ?TdsAction
+{
+    global $db;
+
+    $settings = $c->uniqueness;
+    $incomingUserid = get_userid();
+    $identity = UniquenessService::prepareIdentity($settings, $clkr->click_params, $incomingUserid);
+    $clickid = generate_clickid();
+    $preparedClick = $db->prepare_black_click_for_transaction($clkr->click_params, $c->campaignId);
+    $stage = 'begin';
+    $flowName = '';
+    $offerFlows = $c->offerFlows();
+    $filtersNeedUniqueness = flows_use_uniqueness_filter($offerFlows);
+    $preselectedFlowIndex = null;
+    $preselectedPath = null;
+
+    try {
+        if (!$filtersNeedUniqueness) {
+            $stage = 'flow_selection';
+            foreach ($offerFlows as $index => $candidate) {
+                $resolver = static function (string $kind, array $filter = []) use ($db, $c, $candidate): bool {
+                    return ConversionCapEvaluator::matches($db, $c, $candidate, $kind, $filter);
+                };
+                if ($clkr->click_matches_filters($candidate->filters, $resolver)) {
+                    $preselectedFlowIndex = $index;
+                    break;
+                }
+            }
+            if ($preselectedFlowIndex === null) {
+                throw new NoMatchingFlowException('No matching flow');
+            }
+
+            $preselectedFlow = $offerFlows[$preselectedFlowIndex];
+            $flowName = $preselectedFlow->name;
+            $stage = 'path';
+            $preselectedPath = pick_path($c, $preselectedFlow);
+            if ($preselectedPath === null) {
+                throw new RuntimeException('No executable path in flow: ' . $preselectedFlow->name);
+            }
+        }
+
+        $result = $db->immediate_transaction(function (SQLite3 $connection) use (
+            $c,
+            $offerFlows,
+            $clkr,
+            $settings,
+            $identity,
+            $clickid,
+            $preparedClick,
+            $filtersNeedUniqueness,
+            $preselectedFlowIndex,
+            $preselectedPath,
+            &$stage,
+            &$flowName,
+            $db
+        ): array {
+            $now = time();
+            $ttlCutoff = $now - $settings->ttlHours * 3600;
+
+            $selectedFlowIndex = $preselectedFlowIndex;
+            $plannedPath = $preselectedPath;
+            $flowUniqueByName = [];
+            $campaignUnique = null;
+
+            if ($filtersNeedUniqueness) {
+                $stage = 'campaign_unique';
+                $campaignUnique = UniquenessService::isUnique(
+                    $connection,
+                    $c->campaignId,
+                    null,
+                    $identity,
+                    $ttlCutoff
+                );
+
+                $stage = 'flow_selection';
+                foreach ($offerFlows as $index => $candidate) {
+                    $resolver = function (string $scope, array $filter = []) use (
+                        $campaignUnique,
+                        $connection,
+                        $c,
+                        $candidate,
+                        $db,
+                        $identity,
+                        $ttlCutoff,
+                        &$flowUniqueByName
+                    ): bool {
+                        if (in_array($scope, ['conversion_cap_campaign', 'conversion_cap_flow'], true)) {
+                            return ConversionCapEvaluator::matches($db, $c, $candidate, $scope, $filter);
+                        }
+                        if ($scope === 'campaign') {
+                            return $campaignUnique;
+                        }
+                        if (!array_key_exists($candidate->name, $flowUniqueByName)) {
+                            $flowUniqueByName[$candidate->name] = UniquenessService::isUnique(
+                                $connection,
+                                $c->campaignId,
+                                $candidate->name,
+                                $identity,
+                                $ttlCutoff
+                            );
+                        }
+                        return $flowUniqueByName[$candidate->name];
+                    };
+
+                    if ($clkr->click_matches_filters($candidate->filters, $resolver)) {
+                        $selectedFlowIndex = $index;
+                        break;
+                    }
+                }
+            }
+
+            if ($selectedFlowIndex === null) {
+                throw new NoMatchingFlowException('No matching flow');
+            }
+
+            $flow = $offerFlows[$selectedFlowIndex];
+            $flowName = $flow->name;
+            $stage = 'flow_unique';
+            if (!$filtersNeedUniqueness) {
+                [$campaignUnique, $flowUniqueByName[$flow->name]] = UniquenessService::bothScopesAreUnique(
+                    $connection,
+                    $c->campaignId,
+                    $flow->name,
+                    $identity,
+                    $ttlCutoff
+                );
+            } elseif (!array_key_exists($flow->name, $flowUniqueByName)) {
+                $flowUniqueByName[$flow->name] = UniquenessService::isUnique(
+                    $connection,
+                    $c->campaignId,
+                    $flow->name,
+                    $identity,
+                    $ttlCutoff
+                );
+            }
+            $flowUnique = $flowUniqueByName[$flow->name];
+
+            if ($filtersNeedUniqueness) {
+                $stage = 'path';
+                $plannedPath = pick_path($c, $flow);
+                if ($plannedPath === null) {
+                    throw new RuntimeException('No executable path in flow: ' . $flow->name);
+                }
+            }
+
+            $uniqueFlags = ($campaignUnique ? 2 : 0) | ($flowUnique ? 1 : 0);
+
+            $stage = 'click_insert';
+            $db->insert_black_click_in_transaction(
+                $connection,
+                $identity->userid,
+                $clickid,
+                $preparedClick,
+                $plannedPath->name,
+                $flow->name,
+                $c->campaignId,
+                $identity->hash,
+                $uniqueFlags,
+                $now
+            );
+
+            $stage = 'click_step_insert';
+            $step0 = $plannedPath->steps[0];
+            $step0Mvt = $step0->isFolder()
+                ? select_mvt_assignment($c, $flow, $plannedPath, 0)
+                : [];
+            $db->insert_click_step_in_transaction(
+                $connection,
+                $clickid,
+                0,
+                $step0->label(),
+                $now,
+                $step0Mvt
+            );
+
+            return [
+                'flow_index' => $selectedFlowIndex,
+                'path' => $plannedPath->name,
+                'clickid' => $clickid,
+            ];
+        });
+    } catch (NoMatchingFlowException) {
+        return null;
+    } catch (Throwable $e) {
+        $query = is_array($clkr->click_params['qs'] ?? null) ? $clkr->click_params['qs'] : [];
+        $getName = $settings->getParameter;
+        $rawGet = array_key_exists($getName, $query) ? $query[$getName] : '[missing]';
+        ytds_log('error', 'uniqueness', 'Failed to record click with uniqueness', [
+            'stage' => $stage,
+            'campaign' => $c->campaignId,
+            'flow' => $flowName,
+            'method' => $settings->method,
+            'sqlite_code' => $db->last_write_error_code(),
+            'sqlite_message' => $db->last_write_error_message(),
+            'reason' => $e->getMessage(),
+            'ip' => (string)($clkr->click_params['ip'] ?? ''),
+            'ua' => (string)($clkr->click_params['ua'] ?? ''),
+            'userid' => $incomingUserid,
+            'get_parameter' => $getName,
+            'get_value' => $rawGet,
+        ]);
+        return new TdsAction('black', 'error', '500');
+    }
+
+    $flow = $offerFlows[$result['flow_index']];
+    $clickid = $result['clickid'];
+    $path = $flow->findPath($result['path']);
+    if ($path === null) {
+        return new TdsAction('black', 'die', 'Selected path disappeared from flow: ' . $flow->name);
+    }
+    set_clickid($clickid);
+    if ($settings->usesCookie()) {
+        set_userid_cookie($identity->userid);
+    }
+    experiment_save_flow_path(
+        $c->campaignId,
+        $flow->name,
+        $path->name,
+        $c->saveUserFlow
+    );
+
+    return render_black_action(
+        $c,
+        $flow,
+        $path,
+        $clkr->click_params,
+        $clickid,
+        $identity->userid
+    );
+}
+
+function flows_use_uniqueness_filter(array $flows): bool
+{
+    foreach ($flows as $flow) {
+        if (rules_use_uniqueness_filter($flow->filters ?? [])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function rules_use_uniqueness_filter(mixed $node): bool
+{
+    if (!is_array($node)) {
+        return false;
+    }
+    if (($node['id'] ?? null) === 'uniqueness' || ($node['field'] ?? null) === 'uniqueness') {
+        return true;
+    }
+    foreach ($node as $value) {
+        if (is_array($value) && rules_use_uniqueness_filter($value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function render_black_action(
+    Campaign $c,
+    FlowSettings $flow,
+    PathSettings $path,
+    array $clickparams,
+    string $clickid,
+    string $userid
+): TdsAction {
+    $step0 = $path->steps[0];
+
+    if ($step0->isRedirect()) {
+        $mp = new MacrosProcessor($c, $clickparams, $clickid, $userid);
+        $url = $mp->replace_url_macros($step0->url);
+        return new TdsAction('black', 'redirect', $url, $step0->redirectType);
+    }
+
+    if ($step0->isError()) {
+        return new TdsAction('black', 'error', (string)$step0->errorCode);
+    }
+
+    if ($step0->isDirectLoad()) {
+        $dlUrl = get_directload_step_url($clickid, 0);
+        return new TdsAction('black', 'redirect', $dlUrl, 302);
+    }
+
+    $html = load_step($c, $flow, $path, 0, $clickid, false);
+    return new TdsAction('black', 'html', $html);
+}

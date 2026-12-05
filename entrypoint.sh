@@ -4,28 +4,41 @@ set -euo pipefail
 APP_DIR=/var/www/html
 DATA_DIR=/data
 SETTINGS_FILE="$APP_DIR/settings.local.php"
+DB_FILE="${DB_CONNECTION:-clicks.db}"
 
-mkdir -p "$DATA_DIR"/{db,logs,ycclogs,tmp,backups,bases} \
+mkdir -p "$DATA_DIR"/{db,logs,ycclogs,tmp,backups} \
          "$DATA_DIR"/caching/{landings,whites,whites_curl,devices,currency,proxyvpn,runtime}
 
-# Persist the mutable directories on the mounted volume; code/ itself stays
-# in the image so a redeploy doesn't need to re-pull the repo.
-for d in db logs ycclogs tmp backups bases caching; do
+# code/{logs,ycclogs,tmp,backups,caching} ship empty (.gitkeep only in the
+# real project), so the whole directory can move to the volume. code/db and
+# code/bases carry real PHP/data files (db.php, db.sql, default.json,
+# common.json, bots.txt, geoip2.phar, the DeviceDetector regex tree) that
+# must stay in the image — those two are handled separately below.
+for d in logs ycclogs tmp backups caching; do
     if [ ! -L "$APP_DIR/$d" ]; then
-        rm -rf "$APP_DIR/$d"
+        rm -rf "${APP_DIR:?}/$d"
         ln -s "$DATA_DIR/$d" "$APP_DIR/$d"
     fi
 done
 
+# Only the sqlite file (+ its WAL/SHM siblings) is runtime state inside db/;
+# db.php/db.sql/default.json/common.json stay as shipped in the image.
+for suffix in "" -wal -shm; do
+    link="$APP_DIR/db/${DB_FILE}${suffix}"
+    if [ -e "$link" ] && [ ! -L "$link" ]; then
+        rm -f "$link"
+    fi
+    [ -L "$link" ] || ln -s "$DATA_DIR/db/${DB_FILE}${suffix}" "$link"
+done
+
 # GeoLite2 country + ASN databases, same source install.sh pulls from.
-if [ ! -f "$DATA_DIR/bases/country.mmdb" ]; then
-    curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/geolite2-country.mmdb \
-        -o "$DATA_DIR/bases/country.mmdb"
-fi
-if [ ! -f "$DATA_DIR/bases/asn.mmdb" ]; then
-    curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn.mmdb \
-        -o "$DATA_DIR/bases/asn.mmdb"
-fi
+# Not persisted on the volume: a few hundred KB, cheap to refetch on every
+# boot, and this keeps the shipped bots.txt/geoip2.phar/device-detector tree
+# under bases/ untouched instead of being replaced by an empty mount.
+curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/geolite2-country.mmdb \
+    -o "$APP_DIR/bases/country.mmdb"
+curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn.mmdb \
+    -o "$APP_DIR/bases/asn.mmdb"
 
 DEBUG_VALUE="false"
 if [ "${DEBUG:-false}" = "true" ]; then
@@ -47,14 +60,14 @@ return [
     'adminIp'       => '${ADMIN_IP:-}',
     'adminPath'     => '${ADMIN_PATH:-admin}',
     'apiKey'        => '${API_KEY:-}',
-    'dbConnection'  => '${DB_CONNECTION:-clicks.db}',
+    'dbConnection'  => '${DB_FILE}',
     'debug'         => ${DEBUG_VALUE},
     'timezone'      => '${TIMEZONE:-UTC}',
 ];
 PHP
 fi
 
-chown -R www-data:www-data "$DATA_DIR" "$SETTINGS_FILE"
+chown -R www-data:www-data "$DATA_DIR" "$APP_DIR/db" "$APP_DIR/bases" "$SETTINGS_FILE"
 chmod 0640 "$SETTINGS_FILE"
 find "$DATA_DIR" -type d -exec chmod 0775 {} +
 find "$DATA_DIR" -type f -exec chmod 0664 {} +

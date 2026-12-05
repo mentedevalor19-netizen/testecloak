@@ -1,26 +1,37 @@
 # YellowTDS no Coolify
 
-Esses 4 arquivos (`Dockerfile`, `nginx-site.conf`, `supervisord.conf`, `entrypoint.sh`) buildam o YellowTDS
-(branch `multipleconfigs`) como um único container nginx + php8.4-fpm, com config gerada a partir de
-variáveis de ambiente do Coolify em vez de editar arquivo dentro do container. O `install.sh` oficial
-assume Debian/Ubuntu com `systemd`/`sudo` e certbot próprio — não roda dentro de um container, por isso
-este Dockerfile reimplementa os mesmos pacotes/extensões/permissões dele, mas sem certbot (o Coolify já
-cuida de TLS via Traefik).
+Esses arquivos (`Dockerfile`, `nginx-site.conf`, `supervisord.conf`, `entrypoint.sh` e a pasta
+`YellowTDS-multipleconfigs/code/` vendorizada) buildam o YellowTDS (branch `multipleconfigs`) como um
+único container nginx + php8.4-fpm, com config gerada a partir de variáveis de ambiente do Coolify em
+vez de editar arquivo dentro do container. O `install.sh` oficial assume Debian/Ubuntu com
+`systemd`/`sudo` e certbot próprio — não roda dentro de um container, por isso este Dockerfile
+reimplementa os mesmos pacotes/extensões/permissões dele, mas sem certbot (o Coolify já cuida de TLS
+via Traefik).
+
+O código do YellowTDS em si (pasta `YellowTDS-multipleconfigs/code/`) é copiado do build context, não
+baixado da internet durante o build — evita depender do GitHub estar acessível no momento do build e
+deixa o código auditável/editável direto no repo antes do deploy.
 
 ## Materiais
 
 - Instância Coolify já com um servidor conectado.
-- Conta num host de git (GitHub, GitLab ou Gitea) para hospedar esses 4 arquivos — o Coolify builda a
-  partir de um repositório, não de um Dockerfile colado solto (colar só o Dockerfile não traz os outros
-  3 arquivos pro build context).
+- Conta num host de git (GitHub, GitLab ou Gitea) para hospedar este diretório inteiro — o Coolify
+  builda a partir de um repositório, não de um Dockerfile colado solto (colar só o Dockerfile não traz
+  os outros arquivos nem o código pro build context).
 - Um domínio (ou subdomínio) com DNS A/AAAA apontando pro Coolify, para o Traefik emitir certificado.
 
 ## Passo 1 — subir o repositório de build
 
-1. Crie um repositório git novo (pode ser privado) e suba só estes 4 arquivos na raiz dele. Nenhum
-   segredo vai nesse repositório — a senha de admin entra depois como variável de ambiente no Coolify.
-2. Confirme que os 4 arquivos estão na raiz do repo (não dentro de uma subpasta), porque o Dockerfile
-   usa `COPY nginx-site.conf ...` sem caminho.
+1. Crie um repositório git novo (pode ser privado) e suba este diretório inteiro na raiz dele —
+   `Dockerfile`, `nginx-site.conf`, `supervisord.conf`, `entrypoint.sh`, `README.md` e
+   `YellowTDS-multipleconfigs/code/` com todo o código. Nenhum segredo vai nesse repositório — a senha
+   de admin entra depois como variável de ambiente no Coolify, e `code/db/*.db`, `code/bases/*.mmdb` e
+   `code/settings.local.php` (dados/segredos de runtime) não devem ser versionados — confira que não
+   foram copiados junto antes de commitar.
+2. Confirme que `Dockerfile`, `nginx-site.conf`, `supervisord.conf` e `entrypoint.sh` estão na raiz do
+   repo (não dentro de uma subpasta), porque o Dockerfile usa `COPY nginx-site.conf ...` sem caminho; e
+   que `YellowTDS-multipleconfigs/code/` mantém exatamente esse caminho relativo, porque é o que o
+   `COPY YellowTDS-multipleconfigs/code/ /var/www/html/` do Dockerfile espera.
 
 ## Passo 2 — criar a aplicação no Coolify
 
@@ -37,9 +48,19 @@ Na aba **Storages** da aplicação, adicione um volume:
 - **Source path**: um nome qualquer, ex. `yellowtds-data`.
 - **Destination path**: `/data`.
 
-Esse único ponto de montagem cobre `db/`, `logs/`, `ycclogs/`, `tmp/`, `backups/`, `bases/` e `caching/`
-— o `entrypoint.sh` symlinka cada uma dessas pastas de dentro do container pra dentro de `/data` no
-primeiro boot. Sem esse volume, cada redeploy apaga o banco SQLite de cliques e as estatísticas.
+Esse único ponto de montagem cobre dois tipos de persistência diferentes, porque `db/` e `bases/`
+carregam código/dados estáticos do projeto (`db.php`, `db.sql`, `default.json`, `common.json`,
+`bots.txt`, `geoip2.phar`, a árvore de regex do DeviceDetector) e não podem ser substituídos por um
+symlink pra pasta vazia sem perder esses arquivos:
+
+- `logs/`, `ycclogs/`, `tmp/`, `backups/` e `caching/` — só têm `.gitkeep` no projeto real, então o
+  `entrypoint.sh` troca a pasta inteira por um symlink pra `/data/<pasta>` no primeiro boot.
+- `db/` — fica como veio na imagem; só o arquivo SQLite (`clicks.db` por padrão, + `-wal`/`-shm`) vira
+  symlink pra `/data/db/`. `db.php`/`db.sql`/`default.json`/`common.json` continuam no container.
+- `bases/` — fica como veio na imagem, sem volume. Só `country.mmdb` e `asn.mmdb` são regravados ali
+  a cada boot (poucos segundos de download, mesma fonte do instalador oficial), sem apagar o resto.
+
+Sem o volume em `/data`, cada redeploy apaga o banco SQLite de cliques e as estatísticas.
 
 ## Passo 4 — variáveis de ambiente
 
@@ -62,8 +83,9 @@ precisam aparecer em claro na UI do Coolify.
 
 ## Passo 5 — deploy
 
-1. Clique **Deploy**. O build baixa o PHP 8.4, as extensões (`sqlite3`, `pdo_sqlite`, `mbstring`, `zip`,
-   `curl`, `apcu`, `maxminddb`), e o zip da branch `multipleconfigs` do YellowTDS.
+1. Clique **Deploy**. O build parte do `php:8.4-fpm-bookworm`, instala nginx/supervisor e as extensões
+   (`sqlite3`, `pdo_sqlite`, `mbstring`, `zip`, `curl`, `apcu`, `maxminddb`), e copia
+   `YellowTDS-multipleconfigs/code/` do próprio repositório pro document root.
 2. No primeiro start, o `entrypoint.sh` cria as pastas em `/data`, baixa `country.mmdb` e `asn.mmdb`
    (GeoLite2, mesma fonte do instalador oficial: `sapics/ip-location-db`), e escreve
    `settings.local.php` com os valores das variáveis de ambiente.

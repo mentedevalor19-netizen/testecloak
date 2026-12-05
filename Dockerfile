@@ -1,7 +1,7 @@
 FROM php:8.4-fpm-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        nginx supervisor curl unzip ca-certificates \
+        nginx supervisor curl ca-certificates \
         libsqlite3-dev libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
     && docker-php-ext-install pdo_sqlite sqlite3 mbstring zip curl \
     && printf "\n" | pecl install apcu \
@@ -11,11 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /var/www/html
 
-# code/ is the only directory the upstream README says is needed for deployment.
-RUN curl -fsSL https://github.com/dvygolov/YellowTDS/archive/refs/heads/multipleconfigs.zip -o /tmp/yellowtds.zip \
-    && unzip -q /tmp/yellowtds.zip -d /tmp \
-    && cp -r /tmp/YellowTDS-multipleconfigs/code/. /var/www/html/ \
-    && rm -rf /tmp/yellowtds.zip /tmp/YellowTDS-multipleconfigs
+# Vendored copy of the upstream code/ directory (branch multipleconfigs) —
+# the only directory the project's own README says is needed for deployment.
+COPY YellowTDS-multipleconfigs/code/ /var/www/html/
 
 COPY nginx-site.conf /etc/nginx/sites-available/default
 COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
