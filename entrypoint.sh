@@ -31,15 +31,6 @@ for suffix in "" -wal -shm; do
     [ -L "$link" ] || ln -s "$DATA_DIR/db/${DB_FILE}${suffix}" "$link"
 done
 
-# GeoLite2 country + ASN databases, same source install.sh pulls from.
-# Not persisted on the volume: a few hundred KB, cheap to refetch on every
-# boot, and this keeps the shipped bots.txt/geoip2.phar/device-detector tree
-# under bases/ untouched instead of being replaced by an empty mount.
-curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/geolite2-country.mmdb \
-    -o "$APP_DIR/bases/country.mmdb"
-curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn.mmdb \
-    -o "$APP_DIR/bases/asn.mmdb"
-
 DEBUG_VALUE="false"
 if [ "${DEBUG:-false}" = "true" ]; then
     DEBUG_VALUE="true"
@@ -67,9 +58,28 @@ return [
 PHP
 fi
 
+# Permissions fixed before anything network-dependent runs, so a flaky
+# download below never leaves /data in a half-owned state the app can't use.
 chown -R www-data:www-data "$DATA_DIR" "$APP_DIR/db" "$APP_DIR/bases" "$SETTINGS_FILE"
 chmod 0640 "$SETTINGS_FILE"
 find "$DATA_DIR" -type d -exec chmod 0775 {} +
 find "$DATA_DIR" -type f -exec chmod 0664 {} +
+
+# GeoLite2 country + ASN databases, same source install.sh pulls from.
+# Not persisted on the volume: a few hundred KB, cheap to refetch on every
+# boot, and this keeps the shipped bots.txt/geoip2.phar/device-detector tree
+# under bases/ untouched instead of being replaced by an empty mount.
+# Best-effort: a GitHub hiccup here degrades GEO/ASN filtering, it must not
+# take the whole app down (set -e would otherwise abort the entrypoint here,
+# before php-fpm/nginx ever start).
+if ! curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/geolite2-country.mmdb \
+    -o "$APP_DIR/bases/country.mmdb"; then
+    echo "warning: failed to download country.mmdb, GEO filters will not match until this succeeds" >&2
+fi
+if ! curl -fsSL https://github.com/sapics/ip-location-db/releases/download/latest/origin-asn.mmdb \
+    -o "$APP_DIR/bases/asn.mmdb"; then
+    echo "warning: failed to download asn.mmdb, ASN filters will not match until this succeeds" >&2
+fi
+chown www-data:www-data "$APP_DIR"/bases/*.mmdb 2>/dev/null || true
 
 exec supervisord -c /etc/supervisor/conf.d/supervisord.conf
