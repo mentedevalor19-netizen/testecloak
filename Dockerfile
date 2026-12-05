@@ -2,7 +2,7 @@ FROM php:8.4-fpm-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         nginx supervisor curl ca-certificates \
-        libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
+        libonig-dev libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
     && docker-php-ext-install mbstring zip curl \
     && printf "\n" | pecl install apcu \
     && printf "\n" | pecl install maxminddb \
