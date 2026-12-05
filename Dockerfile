@@ -2,12 +2,11 @@ FROM php:8.4-fpm-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         nginx supervisor curl unzip ca-certificates \
-        libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
+        libsqlite3-dev libzip-dev libcurl4-openssl-dev libmaxminddb-dev libmaxminddb0 \
     && docker-php-ext-install pdo_sqlite sqlite3 mbstring zip curl \
     && printf "\n" | pecl install apcu \
     && printf "\n" | pecl install maxminddb \
     && docker-php-ext-enable apcu maxminddb \
-    && apt-get purge -y --auto-remove libzip-dev libcurl4-openssl-dev libmaxminddb-dev \
     && rm -rf /var/lib/apt/lists/* /tmp/pear
 
 WORKDIR /var/www/html
