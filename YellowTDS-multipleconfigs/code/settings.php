@@ -545,7 +545,23 @@ final class SettingsManager
     private function ensureRuntimeDirectory(): void
     {
         $tmp = $this->rootPath('tmp');
-        if (!is_dir($tmp) && !@mkdir($tmp, 0755, true)) {
+        // tmp/ is typically a symlink into a mounted volume (Docker/Coolify
+        // deployments). PHP's stat cache can report is_dir() as false for such
+        // a path even though the directory genuinely exists and is writable
+        // (observed: mkdir() on a child path succeeds right after is_dir()
+        // claims the parent isn't a directory). clearstatcache() forces a
+        // fresh lookup instead of trusting a possibly-stale cached result,
+        // and the directory is only reported missing if a real mkdir attempt
+        // also fails once that stale cache is out of the way.
+        clearstatcache(true, $tmp);
+        if (is_dir($tmp)) {
+            return;
+        }
+        if (@mkdir($tmp, 0755, true)) {
+            return;
+        }
+        clearstatcache(true, $tmp);
+        if (!is_dir($tmp)) {
             throw new RuntimeException('Failed to create tmp directory');
         }
     }
